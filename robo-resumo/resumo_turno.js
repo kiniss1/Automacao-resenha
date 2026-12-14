@@ -1,7 +1,7 @@
 // resumo_turno.js — monta o resumo de um turno a partir da lista do SharePoint
 // e envia ao painel, que publica no grupo do WhatsApp.
 //
-// uso:   node resumo_turno.js noturno|diurno|14-23 [--data DD/MM/AAAA] [--dry-run]
+// uso:   node resumo_turno.js noturno|diurno|14-23 [--data DD/MM/AAAA] [--dry-run] [--xml arquivo] [--forcar-vazio]
 // env:   ROBO_RESUMO_TOKEN (obrigatório sem --dry-run), PAINEL_URL (opcional)
 //
 // Agendar no Agendador de Tarefas do Windows, um por turno:
@@ -52,6 +52,9 @@ function hora(s) {
   return m && m[1] !== '00:00' ? m[1] : '';
 }
 
+// "22:30 x 07:30" / "22:30 às 07:30" / "22h30 - 07h30" -> "22300730"
+const soDigitos = s => (s || '').replace(/\D/g, '');
+
 function classificar(tipo) {
   const t = tipo.toLowerCase();
   if (t.startsWith('inspe') && !t.includes('termo')) return 'inspecao';
@@ -87,24 +90,29 @@ function consultarSharePoint(start) {
     const outFile  = path.join(tmp, 'resumo_turno_out.xml');
     const psFile   = path.join(tmp, 'resumo_turno.ps1');
     fs.writeFileSync(bodyFile, soap, 'utf8');
+    try { fs.unlinkSync(outFile); } catch (e) { /* não existia */ }
     fs.writeFileSync(psFile, `
+$ErrorActionPreference = 'Stop'
 $b = [System.IO.File]::ReadAllText("${bodyFile}")
 $r = Invoke-WebRequest -Uri "http://${SP_HOST}/_vti_bin/lists.asmx" -Method POST -Body $b -ContentType "text/xml; charset=utf-8" -Headers @{ SOAPAction = "http://schemas.microsoft.com/sharepoint/soap/GetListItems" } -UseDefaultCredentials -UseBasicParsing
 [System.IO.File]::WriteAllText("${outFile}", $r.Content, [System.Text.Encoding]::UTF8)`);
-    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile], { timeout: 60000 }, err => {
-      if (err) return reject(err);
-      resolve(fs.readFileSync(outFile, 'utf8'));
+    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile], { timeout: 60000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`PowerShell falhou ao consultar o SharePoint: ${(stderr || stdout || err.message).toString().trim()}`));
+      let out = '';
+      try { out = fs.readFileSync(outFile, 'utf8'); } catch (e) { /* tratado abaixo */ }
+      if (out.replace(/^\uFEFF/, '').trim() === '') return reject(new Error('SharePoint respondeu vazio (sem XML). Verifique acesso a http://' + SP_HOST + ' e a sessão do Windows.'));
+      resolve(out);
     });
   });
 }
 
-async function montarResumo(turno, base) {
+async function montarResumo(turno, base, xmlFile) {
   const cfg = TURNOS[turno];
   const start = new Date(base.getFullYear(), base.getMonth(), base.getDate() - (cfg.diaAnterior ? 1 : 0), cfg.h, cfg.mi);
-  const xml = await consultarSharePoint(start);
-  const rows = [...xml.matchAll(/<z:row [^>]*\/>/g)].map(m => m[0]);
+  const xml = xmlFile ? fs.readFileSync(xmlFile, 'utf8') : await consultarSharePoint(start);
+  const rows = [...xml.matchAll(/<z:row\b(?:[^>'"]|'[^']*'|"[^"]*")*\/>/g)].map(m => m[0]);
 
-  const itens = rows
+  const todos = rows
     .map(row => ({
       id: attr(row, 'ID'),
       criado: new Date(attr(row, 'Created').replace(' ', 'T')),
@@ -116,8 +124,19 @@ async function montarResumo(turno, base) {
       obs: attr(row, 'OBSAtivRDI'),
       ini: hora(attr(row, 'HorarioPrimeiroContatoMantenedor')),
       lib: hora(attr(row, 'Liberado')),
-    }))
-    .filter(i => i.guarda === cfg.guarda && i.criado >= start);
+    }));
+
+  const itens = todos.filter(i => soDigitos(i.guarda) === soDigitos(cfg.guarda) && i.criado >= start);
+
+  // diagnóstico (stderr): mostra onde os registros se perdem quando o total vem 0
+  const porGuarda = {};
+  todos.forEach(i => { porGuarda[i.guarda || '(vazio)'] = (porGuarda[i.guarda || '(vazio)'] || 0) + 1; });
+  console.error(`[resumo] janela a partir de ${fmtCaml(start)} | linhas lidas do SharePoint: ${rows.length} | no turno: ${itens.length}`);
+  console.error(`[resumo] Guarda nas linhas lidas: ${JSON.stringify(porGuarda)} (esperado: "${cfg.guarda}")`);
+  if (todos.length && !itens.length) {
+    const ex = todos[0];
+    console.error(`[resumo] exemplo: Created="${ex.criado.toString()}" Guarda="${ex.guarda}" sub="${ex.sub}"`);
+  }
 
   const porSub = {};
   itens.forEach(i => { porSub[i.sub] = (porSub[i.sub] || 0) + 1; });
@@ -171,7 +190,7 @@ async function montarResumo(turno, base) {
   if (itens.length) {
     linhas.push('', '👷 *Supervisores*', encTxt);
   }
-  return linhas.join('\n');
+  return { texto: linhas.join('\n'), total: itens.length };
 }
 
 async function enviarAoPainel(turno, data, texto) {
@@ -188,7 +207,7 @@ async function enviarAoPainel(turno, data, texto) {
   const args = process.argv.slice(2);
   const turno = args[0];
   if (!TURNOS[turno]) {
-    console.error('uso: node resumo_turno.js noturno|diurno|14-23 [--data DD/MM/AAAA] [--dry-run]');
+    console.error('uso: node resumo_turno.js noturno|diurno|14-23 [--data DD/MM/AAAA] [--dry-run] [--xml arquivo] [--forcar-vazio]');
     process.exit(1);
   }
   const dataIdx = args.indexOf('--data');
@@ -198,11 +217,16 @@ async function enviarAoPainel(turno, data, texto) {
     base = new Date(y, m - 1, d);
   }
   const dryRun = args.includes('--dry-run');
+  const xmlIdx = args.indexOf('--xml'); // resposta SOAP salva, para depurar sem acessar o SharePoint
+  const xmlFile = xmlIdx > -1 ? args[xmlIdx + 1] : null;
 
-  const texto = await montarResumo(turno, base);
+  const { texto, total } = await montarResumo(turno, base, xmlFile);
   if (dryRun) {
     console.log(texto);
     return;
+  }
+  if (!total && !args.includes('--forcar-vazio')) {
+    throw new Error('Nenhum registro encontrado no turno — resumo NÃO enviado (confira o diagnóstico acima; use --forcar-vazio para enviar mesmo assim).');
   }
   if (!ROBO_TOKEN) throw new Error('Defina ROBO_RESUMO_TOKEN (mesmo valor do painel).');
   await enviarAoPainel(turno, fmtData(base), texto);
