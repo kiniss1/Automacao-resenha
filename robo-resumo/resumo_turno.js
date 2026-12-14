@@ -90,13 +90,18 @@ function consultarSharePoint(start) {
     const outFile  = path.join(tmp, 'resumo_turno_out.xml');
     const psFile   = path.join(tmp, 'resumo_turno.ps1');
     fs.writeFileSync(bodyFile, soap, 'utf8');
+    try { fs.unlinkSync(outFile); } catch (e) { /* não existia */ }
     fs.writeFileSync(psFile, `
+$ErrorActionPreference = 'Stop'
 $b = [System.IO.File]::ReadAllText("${bodyFile}")
 $r = Invoke-WebRequest -Uri "http://${SP_HOST}/_vti_bin/lists.asmx" -Method POST -Body $b -ContentType "text/xml; charset=utf-8" -Headers @{ SOAPAction = "http://schemas.microsoft.com/sharepoint/soap/GetListItems" } -UseDefaultCredentials -UseBasicParsing
 [System.IO.File]::WriteAllText("${outFile}", $r.Content, [System.Text.Encoding]::UTF8)`);
-    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile], { timeout: 60000 }, err => {
-      if (err) return reject(err);
-      resolve(fs.readFileSync(outFile, 'utf8'));
+    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile], { timeout: 60000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`PowerShell falhou ao consultar o SharePoint: ${(stderr || stdout || err.message).toString().trim()}`));
+      let out = '';
+      try { out = fs.readFileSync(outFile, 'utf8'); } catch (e) { /* tratado abaixo */ }
+      if (out.replace(/^\uFEFF/, '').trim() === '') return reject(new Error('SharePoint respondeu vazio (sem XML). Verifique acesso a http://' + SP_HOST + ' e a sessão do Windows.'));
+      resolve(out);
     });
   });
 }
